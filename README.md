@@ -1,68 +1,148 @@
 # Windows TrafficLight
 
-Troca os botões de minimizar, maximizar e fechar de todas as janelas do Windows pelos "traffic lights" do macOS.
+**macOS-style traffic light window controls for Windows.**
 
-- 🔴 fecha · 🟡 minimiza · 🟢 maximiza/restaura
-- Ao passar o mouse sobre o grupo aparecem os símbolos (× − ⤢), como no Mac
-- Janelas inativas mostram os botões em cinza
-- A cor de fundo é lida da própria barra de título, então o remendo some no tema claro, no escuro e no Mica
-- Arrastar a área vazia move a janela, duplo clique maximiza e o botão direito abre o menu do sistema
-- Respeita DPI por monitor, cantos arredondados do Windows 11, janelas "sempre visíveis" e áreas de trabalho virtuais
+Windows TrafficLight replaces the familiar minimize, maximize, and close buttons in Windows title bars with macOS-inspired traffic lights.
 
-## Instalação
+This repository is a development fork of [PedroRuedas/Windows-TrafficLight](https://github.com/PedroRuedas/Windows-TrafficLight), maintained at [ht-khtn/Windows-TrafficLight](https://github.com/ht-khtn/Windows-TrafficLight).
 
-1. Baixe o **`WindowsTrafficLight-Setup-x.y.z.exe`** em [Releases](https://github.com/PedroRuedas/Windows-TrafficLight/releases/latest).
-2. Execute o arquivo. Não precisa de administrador nem de .NET instalado.
-3. Pronto. As bolinhas aparecem em todas as janelas e o app passa a iniciar com o Windows (dá para desmarcar isso durante a instalação).
+## Features
 
-O instalador ainda não tem assinatura digital, então o Windows SmartScreen pode avisar "O Windows protegeu o computador". Clique em **Mais informações → Executar assim mesmo**.
+- **macOS-inspired controls:** Red to close, yellow to minimize, and green to maximize or restore.
+- **Minimal appearance:** Button symbols appear on hover, keeping the interface clean.
+- **Active and inactive states:** Controls change appearance depending on whether their window is active.
+- **Adaptive background:** Samples the target window's title bar color to blend with light, dark, and supported custom title bar appearances.
+- **Per-monitor DPI awareness:** Adapts its dimensions and positioning to different display scaling settings.
+- **Window behavior:** Supports dragging the window from the overlay area, double-clicking to maximize or restore, and right-clicking to open the system menu.
+- **Window integration:** Uses owned layered windows to follow the target window's stacking order and lifecycle.
+- **System tray controls:** Enable, pause, configure startup behavior, or exit from the notification area.
 
-Para desinstalar, use **Configurações → Aplicativos → Windows TrafficLight → Desinstalar**.
+## How it works
 
-Requisitos: Windows 10 1809 ou mais recente (64 bits). O visual foi pensado para o Windows 11.
+Windows does not provide a standard way for one application to directly replace the caption buttons of another application without injecting code into it.
 
-## Como usar
+Windows TrafficLight takes a different approach: it creates a small transparent overlay window owned by each eligible target window.
 
-Um ícone com três bolinhas aparece na bandeja:
+The application:
 
-- **clique esquerdo**: liga ou pausa
-- **botão direito**: *Ativado*, *Iniciar com o Windows* e *Sair*
+1. Detects eligible top-level windows through Windows event hooks and periodic synchronization.
+2. Determines the position and dimensions of their caption buttons.
+3. Creates an overlay aligned with the native caption-button area.
+4. Renders the traffic lights into a transparent bitmap.
+5. Updates the overlay as the target window moves, changes state, or becomes active or inactive.
+6. Sends standard Windows system commands when a traffic light is clicked.
 
-O app se registra sozinho para iniciar com o Windows. Se você desmarcar *Iniciar com o Windows*, essa escolha é respeitada. Se o `.exe` mudar de lugar, o registro é atualizado para o caminho novo na próxima vez que ele abrir.
+Each overlay runs on its own thread, helping isolate individual window interactions from the main tracking loop.
 
-Abrir o app de novo (pelo Menu Iniciar, por exemplo) enquanto ele já está rodando reativa as bolinhas, caso estejam pausadas, e mostra um aviso na bandeja.
+## Requirements
 
-## Compilar
+- Windows 10 version 1809 or later.
+- 64-bit Windows.
+- .NET 10 SDK for development and building from source.
+- Inno Setup 6 for generating the installer.
 
-Requer o .NET 10 SDK e o [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`).
+The application targets `net10.0-windows` and uses Windows Forms and native Windows APIs.
+
+## Building from source
+
+Clone this repository:
 
 ```powershell
-.\build-installer.ps1              # usa a versão do TrafficLight.csproj
+git clone https://github.com/ht-khtn/Windows-TrafficLight.git
+cd Windows-TrafficLight
+```
+
+Run the application during development:
+
+```powershell
+dotnet run
+```
+
+Build the installer:
+
+```powershell
+.\build-installer.ps1
+```
+
+To specify a version:
+
+```powershell
 .\build-installer.ps1 -Version 1.1.0
 ```
 
-O instalador é gerado em `dist\installer\`. Para só rodar o app durante o desenvolvimento, use `dotnet run`.
+The installer is generated in:
 
-## Como funciona
+```text
+dist\installer\
+```
 
-O Windows não permite trocar os botões de outros programas sem injetar código neles. Por isso o app desenha, por cima dos botões nativos, uma pequena janela transparente "possuída" (*owned*) pela janela alvo. Assim ela acompanha automaticamente a ordem das janelas, a minimização e a área de trabalho virtual da janela alvo.
+The build script publishes a self-contained `win-x64` application, so the resulting installation does not require a separately installed .NET runtime.
 
-- **Onde estão os botões**: primeiro o app pergunta à própria janela via `WM_NCHITTEST`. Apps com barra de título própria (Chrome, Edge, VS Code, Configurações, WinUI) respondem a isso por causa do Snap Layouts. Se a janela não responder, ele usa `DWMWA_CAPTION_BUTTON_BOUNDS` (caso do Explorer e das janelas Win32 padrão).
-- **Eventos**: usa `SetWinEventHook` para foco, movimento, minimizar, mostrar, ocultar e destruir janelas, além de uma verificação a cada 1 s.
-- **Isolamento**: cada sobreposição roda na sua própria thread. Se um app travar, só a bolinha daquele app trava.
+## Usage
 
-| Arquivo | Função |
-| --- | --- |
-| `WindowTracker.cs` | Descobre as janelas, mede os botões e amostra a cor |
-| `Overlay.cs` | Janela de sobreposição: thread, mouse e ações |
-| `TrafficLightRenderer.cs` | Desenho dos círculos e glifos |
-| `TrayApp.cs` | Ícone na bandeja e configurações (HKCU) |
-| `installer\TrafficLight.iss` | Script do instalador (Inno Setup) |
-| `build-installer.ps1` | Gera o executável autossuficiente e o instalador |
+After launching, Windows TrafficLight runs in the system tray.
 
-## Limitações
+| Action                    | Behavior                        |
+| ------------------------- | ------------------------------- |
+| Left-click the tray icon  | Toggle traffic lights on or off |
+| Right-click the tray icon | Open application settings       |
+| Enable / Disable          | Control overlay visibility      |
+| Start with Windows        | Configure automatic startup     |
+| Exit                      | Close the application           |
 
-- Janelas de apps rodando como administrador são ignoradas, a menos que o TrafficLight também rode como administrador (o Windows bloqueia os cliques entre níveis de privilégio).
-- Os botões ficam à direita, onde estão os do Windows. Movê-los para a esquerda cobriria abas, menus e títulos dos apps.
-- Ao arrastar uma janela muito rápido, a sobreposição pode ficar um quadro atrasada.
-- Janelas em tela cheia (F11, jogos) e janelas sem barra de título não são alteradas.
+Launching the application again while an instance is already running requests the existing instance to reactivate its traffic lights.
+
+## Compatibility and limitations
+
+Windows TrafficLight works with standard Windows windows and many applications with custom title bars.
+
+Some limitations remain:
+
+- Windows applications running with elevated privileges are ignored unless Windows TrafficLight runs at an equivalent privilege level.
+- Fullscreen windows and windows without a standard caption area are not supported.
+- Custom title bars may expose different hit-testing behavior depending on the application.
+- Rapid window movement may cause the overlay to lag briefly behind its target.
+- Title bar color sampling depends on whether the sampled screen area is visible.
+
+Compatibility with individual applications and Windows configurations may vary.
+
+## Development roadmap
+
+This fork focuses on improving reliability, visual consistency, and synchronization with Windows window behavior.
+
+Planned improvements include:
+
+- **Reliable overlay recovery:** Automatically recreate overlays when initialization fails, without requiring the user to restart the feature.
+- **Reliable message delivery:** Prevent overlays from becoming stuck when Windows message delivery fails.
+- **Capsule-shaped patch:** Replace the current rectangular caption patch with a fully rounded capsule-shaped background.
+- **Transition synchronization:** Improve overlay synchronization during minimize, maximize, and restore animations.
+- **Improved compatibility:** Continue testing DPI scaling, custom title bars, multiple monitors, and different window states.
+
+These improvements are under development and should not be considered available until implemented and verified.
+
+## Project structure
+
+| File                         | Responsibility                                                     |
+| ---------------------------- | ------------------------------------------------------------------ |
+| `Program.cs`                 | Application entry point and single-instance handling               |
+| `TrayApp.cs`                 | System tray interface, settings, and application lifecycle         |
+| `WindowTracker.cs`           | Window discovery, event tracking, geometry, and overlay management |
+| `Overlay.cs`                 | Overlay window lifecycle, rendering updates, and mouse interaction |
+| `TrafficLightRenderer.cs`    | Traffic light layout, rendering, and tray icon                     |
+| `Native.cs`                  | Windows API declarations, structures, and interop helpers          |
+| `TrafficLight.csproj`        | Project configuration and build settings                           |
+| `app.manifest`               | Application manifest and DPI awareness                             |
+| `build-installer.ps1`        | Application publishing and installer build                         |
+| `installer/TrafficLight.iss` | Inno Setup configuration                                           |
+
+## Acknowledgements
+
+Windows TrafficLight is based on the original project by [PedroRuedas](https://github.com/PedroRuedas).
+
+Original repository: [PedroRuedas/Windows-TrafficLight](https://github.com/PedroRuedas/Windows-TrafficLight)
+
+This fork retains the original project's foundation while exploring improvements to its implementation and user experience.
+
+## License
+
+No `LICENSE` file is currently included in this repository. The licensing and redistribution terms of the original source code have not been established in this fork. Please do not assume that forking the repository grants additional redistribution rights.
