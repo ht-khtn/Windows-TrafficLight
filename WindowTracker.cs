@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -11,27 +12,47 @@ namespace TrafficLight;
 /// </summary>
 internal sealed class WindowTracker : IDisposable
 {
-    private sealed record Geometry(RECT Cover, float Scale, bool Maximized, bool CanMinimize, bool CanMaximize,
-        bool CloseOnly, int CornerRadius, bool Topmost);
+    private sealed record Geometry(RECT Frame, RECT Cover, float Scale, bool Maximized, bool CanMinimize, bool CanMaximize,
+        bool CloseOnly, bool Topmost);
+
+    private sealed record OverlayRetry(int Failures, long RetryAt, bool Eligible);
+
+    private sealed class Transition
+    {
+        public long StartedAt;
+        public bool RestorePending;
+        public bool HasSample;
+        public RECT Frame;
+        public bool Iconic;
+        public bool Visible;
+        public bool Maximized;
+        public int UnchangedSamples;
+    }
 
     /// <summary>Caption button position learned through WM_NCHITTEST, relative to the frame's top-right corner.</summary>
     private sealed record Probe(bool Maximized, uint Dpi, bool Found, int LeftFromRight, int Height,
         bool HasMinimize, bool HasMaximize, long Time, int Misses = 0);
 
-    private static readonly OverlayState Hidden = new(false, default, Color.Empty, false, false, false, false, false, 0, 1, false);
+    private static readonly OverlayState Hidden = new(false, default, Color.Empty, false, false, false, false, false, 1, false);
 
     private readonly Dictionary<IntPtr, Overlay> overlays = new();
+    private readonly Dictionary<IntPtr, OverlayRetry> retries = new();
+    private readonly Dictionary<IntPtr, Geometry> measured = new();
+    private readonly Dictionary<IntPtr, Transition> transitions = new();
     private readonly Dictionary<IntPtr, Probe> probes = new();
     private readonly Dictionary<uint, bool> elevatedPids = new();
     private readonly HashSet<IntPtr> moving = new();
+    private readonly HashSet<IntPtr> minimizing = new();
     private readonly HashSet<IntPtr> resampleSoon = new();
     private readonly List<IntPtr> hooks = new();
+    private readonly ConcurrentQueue<(Overlay Overlay, OverlayNotificationKind Kind)> overlayNotifications = new();
     private readonly WinEventProc eventProc;
     private readonly System.Windows.Forms.Timer heartbeat = new() { Interval = 1000 };
     private readonly System.Windows.Forms.Timer resampleTimer = new() { Interval = 250 };
+    private readonly System.Windows.Forms.Timer retryTimer = new();
+    private readonly System.Windows.Forms.Timer transitionTimer = new() { Interval = 16 };
     private readonly uint ownPid = (uint)Environment.ProcessId;
     private readonly bool selfElevated;
-    private readonly bool isWindows11 = Environment.OSVersion.Version.Build >= 22000;
     private IntPtr foreground;
     private int ticks;
     private bool running;
@@ -42,12 +63,15 @@ internal sealed class WindowTracker : IDisposable
         selfElevated = IsProcessElevated(ownPid);
         heartbeat.Tick += (_, _) => Heartbeat();
         resampleTimer.Tick += (_, _) => FlushResamples();
+        retryTimer.Tick += (_, _) => RetryTick();
+        transitionTimer.Tick += (_, _) => TransitionTick();
     }
 
     public void Start()
     {
         if (running) return;
         running = true;
+        ProcessOverlayNotifications();
 
         (uint, uint)[] ranges =
         {
@@ -75,12 +99,18 @@ internal sealed class WindowTracker : IDisposable
         running = false;
         heartbeat.Stop();
         resampleTimer.Stop();
+        retryTimer.Stop();
+        transitionTimer.Stop();
         foreach (var hook in hooks) UnhookWinEvent(hook);
         hooks.Clear();
         foreach (var overlay in overlays.Values) overlay.Dispose();
         overlays.Clear();
+        retries.Clear();
+        measured.Clear();
+        transitions.Clear();
         probes.Clear();
         moving.Clear();
+        minimizing.Clear();
         resampleSoon.Clear();
     }
 
@@ -89,6 +119,8 @@ internal sealed class WindowTracker : IDisposable
         Stop();
         heartbeat.Dispose();
         resampleTimer.Dispose();
+        retryTimer.Dispose();
+        transitionTimer.Dispose();
     }
 
     // ---------------------------------------------------------------- events
@@ -115,17 +147,36 @@ internal sealed class WindowTracker : IDisposable
                 return;
             case EVENT_SYSTEM_MOVESIZESTART:
                 moving.Add(hwnd);
+                transitions.Remove(hwnd);
+                UpdateTransitionTimer();
+                return;
+            case EVENT_SYSTEM_MINIMIZESTART:
+                minimizing.Add(hwnd);
+                transitions.Remove(hwnd);
+                UpdateTransitionTimer();
                 return;
             case EVENT_SYSTEM_MOVESIZEEND:
                 moving.Remove(hwnd);
                 SyncWindow(hwnd, resample: true);
                 return;
+            case EVENT_SYSTEM_MINIMIZEEND:
+                minimizing.Add(hwnd);
+                BeginTransition(hwnd, restorePending: true);
+                SyncWindow(hwnd, resample: false);
+                return;
         }
 
         if (!overlays.ContainsKey(hwnd) && GetAncestor(hwnd, GA_ROOT) != hwnd) return;
 
+        if (evt == EVENT_OBJECT_LOCATIONCHANGE)
+        {
+            bool changed = SyncWindow(hwnd, resample: false);
+            if (changed && !moving.Contains(hwnd)) BeginTransition(hwnd, restorePending: false);
+            return;
+        }
+
         SyncWindow(hwnd, resample: false);
-        if (evt is EVENT_OBJECT_SHOW or EVENT_SYSTEM_MINIMIZEEND or EVENT_OBJECT_UNCLOAKED)
+        if (evt is EVENT_OBJECT_SHOW or EVENT_OBJECT_UNCLOAKED)
             QueueResample(hwnd);
     }
 
@@ -133,6 +184,7 @@ internal sealed class WindowTracker : IDisposable
     {
         ticks++;
         foreground = GetForegroundWindow();
+        ProcessOverlayNotifications();
         SyncAll(resampleAll: ticks % 4 == 0);
     }
 
@@ -152,8 +204,148 @@ internal sealed class WindowTracker : IDisposable
         foreach (var hwnd in list) SyncWindow(hwnd, resample: true);
     }
 
+    private void OnOverlayNotification(Overlay overlay, OverlayNotificationKind kind) =>
+        overlayNotifications.Enqueue((overlay, kind));
+
+    private void ProcessOverlayNotifications()
+    {
+        while (overlayNotifications.TryDequeue(out var notification))
+        {
+            var overlay = notification.Overlay;
+            IntPtr hwnd = overlay.Target;
+            if (!overlays.TryGetValue(hwnd, out var current) || !ReferenceEquals(current, overlay))
+            {
+                if (notification.Kind == OverlayNotificationKind.Failed) overlay.Dispose();
+                continue;
+            }
+
+            if (notification.Kind == OverlayNotificationKind.Ready)
+            {
+                retries.Remove(hwnd);
+                ScheduleRetryTimer();
+                continue;
+            }
+
+            overlays.Remove(hwnd);
+            overlay.Dispose();
+            if (!running || !IsWindow(hwnd)) continue;
+            if (GetWindowThreadProcessId(hwnd, out uint pid) == 0 || pid != overlay.TargetProcessId)
+            {
+                retries.Remove(hwnd);
+                measured.Remove(hwnd);
+                probes.Remove(hwnd);
+                ScheduleRetryTimer();
+                continue;
+            }
+
+            int failures = retries.TryGetValue(hwnd, out var retry) ? Math.Min(retry.Failures + 1, 7) : 1;
+            long interval = Math.Min(500L << (failures - 1), 30_000);
+            bool eligible = !IsIconic(hwnd) && Measure(hwnd) != null;
+            retries[hwnd] = new OverlayRetry(failures, Environment.TickCount64 + interval, eligible);
+            ScheduleRetryTimer();
+        }
+    }
+
+    private void RetryTick()
+    {
+        retryTimer.Stop();
+        ProcessOverlayNotifications();
+        long now = Environment.TickCount64;
+        foreach (var hwnd in retries.Where(kv => kv.Value.Eligible && kv.Value.RetryAt <= now).Select(kv => kv.Key).ToArray())
+            SyncWindow(hwnd, resample: false);
+        ScheduleRetryTimer();
+    }
+
+    private void ScheduleRetryTimer()
+    {
+        retryTimer.Stop();
+        var next = retries.Values.Where(r => r.Eligible).Select(r => r.RetryAt).DefaultIfEmpty(long.MaxValue).Min();
+        if (next == long.MaxValue) return;
+        retryTimer.Interval = (int)Math.Clamp(next - Environment.TickCount64, 1, int.MaxValue);
+        retryTimer.Start();
+    }
+
+    private void BeginTransition(IntPtr hwnd, bool restorePending)
+    {
+        if (moving.Contains(hwnd) || !IsWindow(hwnd)) return;
+        if (transitions.TryGetValue(hwnd, out var transition))
+        {
+            transition.RestorePending |= restorePending;
+            transition.HasSample = false;
+            transition.UnchangedSamples = 0;
+        }
+        else
+        {
+            transitions[hwnd] = new Transition
+            {
+                StartedAt = Environment.TickCount64,
+                RestorePending = restorePending,
+            };
+        }
+        UpdateTransitionTimer();
+    }
+
+    private void TransitionTick()
+    {
+        ProcessOverlayNotifications();
+        long now = Environment.TickCount64;
+        foreach (var (hwnd, transition) in transitions.ToArray())
+        {
+            if (!IsWindow(hwnd))
+            {
+                Forget(hwnd);
+                continue;
+            }
+
+            bool iconic = IsIconic(hwnd);
+            bool visible = IsWindowVisible(hwnd);
+            if (iconic || !visible)
+            {
+                if (transition.RestorePending && now - transition.StartedAt < 2000) continue;
+                transitions.Remove(hwnd);
+                minimizing.Remove(hwnd);
+                continue;
+            }
+
+            var geo = Measure(hwnd);
+            if (geo == null)
+            {
+                SyncWindow(hwnd, resample: false);
+                transitions.Remove(hwnd);
+                minimizing.Remove(hwnd);
+                continue;
+            }
+
+            SyncWindow(hwnd, resample: false, measuredGeometry: geo);
+            bool unchanged = transition.HasSample &&
+                transition.Frame.Left == geo.Frame.Left && transition.Frame.Top == geo.Frame.Top &&
+                transition.Frame.Right == geo.Frame.Right && transition.Frame.Bottom == geo.Frame.Bottom &&
+                transition.Maximized == geo.Maximized && transition.Iconic == iconic && transition.Visible == visible;
+            transition.UnchangedSamples = unchanged ? transition.UnchangedSamples + 1 : 0;
+            transition.HasSample = true;
+            transition.Frame = geo.Frame;
+            transition.Maximized = geo.Maximized;
+            transition.Iconic = iconic;
+            transition.Visible = visible;
+
+            if (transition.UnchangedSamples >= 4 || now - transition.StartedAt >= 2000)
+            {
+                transitions.Remove(hwnd);
+                minimizing.Remove(hwnd);
+            }
+        }
+        UpdateTransitionTimer();
+    }
+
+    private void UpdateTransitionTimer()
+    {
+        if (transitions.Count == 0) transitionTimer.Stop();
+        else if (!transitionTimer.Enabled) transitionTimer.Start();
+    }
+
     private void SyncAll(bool resampleAll)
     {
+        ProcessOverlayNotifications();
         var seen = new HashSet<IntPtr>();
         var pids = new HashSet<uint>();
         EnumWindows((hwnd, _) =>
@@ -161,12 +353,13 @@ internal sealed class WindowTracker : IDisposable
             seen.Add(hwnd);
             GetWindowThreadProcessId(hwnd, out uint pid);
             pids.Add(pid);
-            if (overlays.ContainsKey(hwnd) || IsWindowVisible(hwnd))
+            if (overlays.ContainsKey(hwnd) || retries.ContainsKey(hwnd) || IsWindowVisible(hwnd))
                 SyncWindow(hwnd, resampleAll || hwnd == foreground);
             return true;
         }, IntPtr.Zero);
 
-        foreach (var hwnd in overlays.Keys.Where(h => !seen.Contains(h) || !IsWindow(h)).ToList())
+        foreach (var hwnd in overlays.Keys.Concat(retries.Keys).Concat(transitions.Keys)
+                     .Distinct().Where(h => !seen.Contains(h) || !IsWindow(h)).ToArray())
             Forget(hwnd);
         foreach (var hwnd in probes.Keys.Where(h => !seen.Contains(h)).ToList())
             probes.Remove(hwnd);
@@ -180,26 +373,72 @@ internal sealed class WindowTracker : IDisposable
         if (overlays.Remove(hwnd, out var overlay)) overlay.Dispose();
         probes.Remove(hwnd);
         moving.Remove(hwnd);
+        minimizing.Remove(hwnd);
+        retries.Remove(hwnd);
+        measured.Remove(hwnd);
+        transitions.Remove(hwnd);
         resampleSoon.Remove(hwnd);
+        ScheduleRetryTimer();
+        UpdateTransitionTimer();
     }
 
     // ---------------------------------------------------------------- sync
 
-    private void SyncWindow(IntPtr hwnd, bool resample)
+    private bool SyncWindow(IntPtr hwnd, bool resample, Geometry? measuredGeometry = null)
     {
-        if (hwnd == IntPtr.Zero) return;
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
 
-        var geo = Measure(hwnd);
+        bool iconic = IsIconic(hwnd);
+        bool visible = IsWindowVisible(hwnd);
+        bool restorePending = transitions.TryGetValue(hwnd, out var transition) && transition.RestorePending;
+        if (iconic || (!visible && (minimizing.Contains(hwnd) || restorePending)))
+        {
+            SetRetryEligibility(hwnd, false);
+            return false;
+        }
+
+        GetWindowThreadProcessId(hwnd, out uint pid);
         overlays.TryGetValue(hwnd, out var overlay);
+        if (overlay != null && overlay.TargetProcessId != pid)
+        {
+            overlays.Remove(hwnd);
+            overlay.Dispose();
+            retries.Remove(hwnd);
+            probes.Remove(hwnd);
+            measured.Remove(hwnd);
+            overlay = null;
+        }
+
+        var geo = measuredGeometry ?? Measure(hwnd);
         if (geo == null)
         {
             overlay?.Update(Hidden);
-            return;
+            measured.Remove(hwnd);
+            SetRetryEligibility(hwnd, false);
+            return false;
         }
+
+        if (restorePending)
+        {
+            transition!.RestorePending = false;
+            QueueResample(hwnd);
+        }
+        minimizing.Remove(hwnd);
+        bool geometryChanged = !measured.TryGetValue(hwnd, out var previousGeometry) || previousGeometry != geo;
+        measured[hwnd] = geo;
 
         if (overlay == null)
         {
-            overlay = new Overlay(hwnd, geo.Topmost);
+            if (retries.TryGetValue(hwnd, out var retry) && retry.RetryAt > Environment.TickCount64)
+            {
+                retries[hwnd] = retry with { Eligible = true };
+                ScheduleRetryTimer();
+                return geometryChanged;
+            }
+            if (retries.TryGetValue(hwnd, out retry))
+                retries[hwnd] = retry with { Eligible = false };
+            ScheduleRetryTimer();
+            overlay = new Overlay(hwnd, geo.Topmost, OnOverlayNotification);
             overlays[hwnd] = overlay;
             resample = true;
         }
@@ -219,9 +458,16 @@ internal sealed class WindowTracker : IDisposable
             CanMinimize: geo.CanMinimize,
             CanMaximize: geo.CanMaximize,
             CloseOnly: geo.CloseOnly,
-            CornerRadius: geo.CornerRadius,
             Scale: geo.Scale,
             Topmost: geo.Topmost));
+        return geometryChanged;
+    }
+
+    private void SetRetryEligibility(IntPtr hwnd, bool eligible)
+    {
+        if (!retries.TryGetValue(hwnd, out var retry) || retry.Eligible == eligible) return;
+        retries[hwnd] = retry with { Eligible = eligible };
+        ScheduleRetryTimer();
     }
 
     private Geometry? Measure(IntPtr hwnd)
@@ -278,22 +524,9 @@ internal sealed class WindowTracker : IDisposable
         bool canMin = hasMin && (!hasSysMenu || (style & WS_MINIMIZEBOX) != 0);
         bool canMax = hasMax && (!hasSysMenu || (style & WS_MAXIMIZEBOX) != 0);
 
-        return new Geometry(cover, scale, maximized, canMin, canMax,
+        return new Geometry(frame, cover, scale, maximized, canMin, canMax,
             CloseOnly: !hasMin && !hasMax,
-            CornerRadius: CornerRadius(hwnd, maximized, scale) ,
             Topmost: (ex & WS_EX_TOPMOST) != 0);
-    }
-
-    private int CornerRadius(IntPtr hwnd, bool maximized, float scale)
-    {
-        if (!isWindows11 || maximized) return 0;
-        DwmGetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, out int pref, sizeof(int));
-        return pref switch
-        {
-            1 => 0,                              // DWMWCP_DONOTROUND
-            3 => (int)Math.Round(4 * scale) - 1, // DWMWCP_ROUNDSMALL
-            _ => (int)Math.Round(8 * scale) - 1,
-        };
     }
 
     private static bool IsFullscreen(IntPtr hwnd, RECT frame)

@@ -1,4 +1,7 @@
+using System.ComponentModel;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using static TrafficLight.Native;
 
 namespace TrafficLight;
@@ -11,26 +14,35 @@ namespace TrafficLight;
 /// the input queues of both threads, so every overlay runs on its own thread: a hung
 /// application can only freeze its own overlay, never the tracker or other overlays.
 /// </summary>
+internal enum OverlayNotificationKind { Ready, Failed }
+
 internal sealed class Overlay : IDisposable
 {
     private const int WM_APP_UPDATE = WM_APP + 1;
     private const int WM_APP_CLOSE = WM_APP + 2;
 
     public IntPtr Target { get; }
+    public uint TargetProcessId { get; }
 
-    /// <summary>Last sampled title bar colour (tracker thread only).</summary>
     public Color? Background { get; set; }
 
+    private readonly Action<Overlay, OverlayNotificationKind> notify;
     private readonly object gate = new();
     private OverlayState? pending;
     private OverlayState? lastSent;
     private bool posted;
     private bool disposed;
+    private bool faulted;
+    private bool readyReported;
     private IntPtr hwnd;
+    private uint threadId;
 
-    public Overlay(IntPtr target, bool topmost)
+    public Overlay(IntPtr target, bool topmost, Action<Overlay, OverlayNotificationKind> notify)
     {
         Target = target;
+        GetWindowThreadProcessId(target, out uint pid);
+        TargetProcessId = pid;
+        this.notify = notify;
         var thread = new Thread(() => Run(topmost)) { IsBackground = true, Name = $"Overlay {target:X}" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
@@ -39,18 +51,17 @@ internal sealed class Overlay : IDisposable
     /// <summary>Called from the tracker thread. Coalesces bursts of updates into one repaint.</summary>
     public void Update(OverlayState state)
     {
-        if (state.Equals(lastSent)) return;
-        lastSent = state;
-
         IntPtr h;
         lock (gate)
         {
+            if (disposed || faulted || state.Equals(lastSent)) return;
+            lastSent = state;
             pending = state;
-            if (posted || hwnd == IntPtr.Zero || disposed) return;
+            if (posted || hwnd == IntPtr.Zero) return;
             posted = true;
             h = hwnd;
         }
-        PostMessage(h, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
+        if (!PostMessage(h, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero)) Fail();
     }
 
     public void Dispose()
@@ -62,7 +73,10 @@ internal sealed class Overlay : IDisposable
             disposed = true;
             h = hwnd;
         }
-        if (h != IntPtr.Zero) PostMessage(h, WM_APP_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        if (h == IntPtr.Zero || PostMessage(h, WM_APP_CLOSE, IntPtr.Zero, IntPtr.Zero)) return;
+        uint id;
+        lock (gate) id = threadId;
+        if (id != 0) PostThreadMessage(id, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
     }
 
     private OverlayState? TakePending()
@@ -76,28 +90,94 @@ internal sealed class Overlay : IDisposable
         }
     }
 
+    private void Fail()
+    {
+        lock (gate)
+        {
+            if (disposed || faulted) return;
+            faulted = true;
+            posted = false;
+        }
+        notify(this, OverlayNotificationKind.Failed);
+    }
+
+    private void ReportReady()
+    {
+        lock (gate)
+        {
+            if (disposed || faulted || readyReported) return;
+            readyReported = true;
+        }
+        notify(this, OverlayNotificationKind.Ready);
+    }
+
+    private bool IsDisposed
+    {
+        get { lock (gate) return disposed; }
+    }
+
     private void Run(bool topmost)
     {
+        lock (gate) threadId = GetCurrentThreadId();
         var window = new OverlayWindow(this);
         try
         {
+            if (!IsWindow(Target)) throw new InvalidOperationException("The target window no longer exists.");
             window.Create(Target, topmost);
-        }
-        catch
-        {
-            return; // target vanished or refused ownership
-        }
+            if (!IsWindow(Target) || GetWindowThreadProcessId(Target, out uint pid) == 0 || pid != TargetProcessId)
+                throw new InvalidOperationException("The target window changed during overlay creation.");
 
-        bool post;
-        lock (gate)
-        {
-            hwnd = window.Handle;
-            post = disposed || pending != null;
-            posted = post;
-        }
-        if (post) PostMessage(hwnd, disposed ? WM_APP_CLOSE : WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero);
+            bool postClose;
+            bool postUpdate;
+            lock (gate)
+            {
+                hwnd = window.Handle;
+                postClose = disposed;
+                postUpdate = !postClose && !faulted && pending != null;
+                posted = postUpdate;
+            }
 
-        Application.Run();
+            if (postClose)
+                PostCloseOrQuit(window.Handle);
+            else if (postUpdate && !PostMessage(window.Handle, WM_APP_UPDATE, IntPtr.Zero, IntPtr.Zero))
+                Fail();
+
+            Application.Run();
+        }
+        catch (Exception)
+        {
+            Fail();
+        }
+        finally
+        {
+            lock (gate)
+            {
+                hwnd = IntPtr.Zero;
+                pending = null;
+                posted = false;
+            }
+            try
+            {
+                if (window.Handle != IntPtr.Zero) window.Destroy();
+            }
+            catch (Exception)
+            {
+                Fail();
+            }
+            finally
+            {
+                lock (gate) threadId = 0;
+            }
+            if (!IsDisposed) Fail();
+        }
+    }
+
+    private void PostCloseOrQuit(IntPtr handle)
+    {
+        if (handle != IntPtr.Zero && PostMessage(handle, WM_APP_CLOSE, IntPtr.Zero, IntPtr.Zero)) return;
+        uint id;
+        lock (gate) id = threadId;
+        if (id != 0) PostThreadMessage(id, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
     }
 
     private sealed class OverlayWindow : NativeWindow
@@ -131,64 +211,81 @@ internal sealed class Overlay : IDisposable
             CreateHandle(cp);
         }
 
+        public void Destroy() => DestroyHandle();
+
         protected override void WndProc(ref Message m)
         {
-            switch (m.Msg)
+            try
             {
-                case WM_APP_UPDATE:
-                    var next = owner.TakePending();
-                    if (next != null) Apply(next);
-                    return;
+                switch (m.Msg)
+                {
+                    case WM_APP_UPDATE:
+                        var next = owner.TakePending();
+                        if (next != null) Apply(next);
+                        return;
 
-                case WM_APP_CLOSE:
-                    DestroyHandle();
-                    Exit();
-                    return;
+                    case WM_APP_CLOSE:
+                        DestroyHandle();
+                        Exit();
+                        return;
 
-                case WM_MOUSEACTIVATE:
-                    m.Result = MA_NOACTIVATE;
-                    return;
+                    case WM_MOUSEACTIVATE:
+                        m.Result = MA_NOACTIVATE;
+                        return;
 
-                case WM_MOUSEMOVE:
-                    OnMouseMove(PointFrom(m.LParam));
-                    return;
+                    case WM_MOUSEMOVE:
+                        OnMouseMove(PointFrom(m.LParam));
+                        return;
 
-                case WM_MOUSELEAVE:
-                    tracking = false;
-                    if (pressed < 0 && groupHover)
-                    {
-                        groupHover = false;
-                        Redraw();
-                    }
-                    return;
+                    case WM_MOUSELEAVE:
+                        tracking = false;
+                        if (pressed < 0 && groupHover)
+                        {
+                            groupHover = false;
+                            Redraw();
+                        }
+                        return;
 
-                case WM_LBUTTONDOWN:
-                    OnLeftDown(PointFrom(m.LParam));
-                    return;
+                    case WM_LBUTTONDOWN:
+                        OnLeftDown(PointFrom(m.LParam));
+                        return;
 
-                case WM_LBUTTONUP:
-                    OnLeftUp(PointFrom(m.LParam));
-                    return;
+                    case WM_LBUTTONUP:
+                        OnLeftUp(PointFrom(m.LParam));
+                        return;
 
-                case WM_CAPTURECHANGED:
-                    if (pressed >= 0)
-                    {
-                        pressed = -1;
-                        Redraw();
-                    }
-                    break;
+                    case WM_CAPTURECHANGED:
+                        if (pressed >= 0)
+                        {
+                            pressed = -1;
+                            Redraw();
+                        }
+                        break;
 
-                case WM_RBUTTONUP:
-                    if (HitButton(PointFrom(m.LParam)) < 0 && GetCursorPos(out var cur))
-                        PostMessage(owner.Target, WM_POPUPSYSTEMMENU, IntPtr.Zero, MakeLParam(cur.X, cur.Y));
-                    return;
+                    case WM_RBUTTONUP:
+                        if (HitButton(PointFrom(m.LParam)) < 0 && GetCursorPos(out var cur))
+                            PostTargetMessage(WM_POPUPSYSTEMMENU, IntPtr.Zero, MakeLParam(cur.X, cur.Y));
+                        return;
 
-                case WM_DESTROY:
-                    base.WndProc(ref m);
-                    Exit(); // the owner was destroyed, which destroys us too
-                    return;
+                    case WM_DESTROY:
+                        base.WndProc(ref m);
+                        Exit();
+                        return;
+                }
+                base.WndProc(ref m);
             }
-            base.WndProc(ref m);
+            catch (Exception)
+            {
+                owner.Fail();
+                try
+                {
+                    if (Handle != IntPtr.Zero) DestroyHandle();
+                }
+                finally
+                {
+                    Exit();
+                }
+            }
         }
 
         private void Exit()
@@ -209,6 +306,7 @@ internal sealed class Overlay : IDisposable
                 shown = false;
                 groupHover = false;
                 pressed = -1;
+                owner.ReportReady();
                 return;
             }
 
@@ -217,7 +315,8 @@ internal sealed class Overlay : IDisposable
             if (s.Topmost != topmost)
             {
                 topmost = s.Topmost;
-                SetWindowPos(Handle, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                if (!SetWindowPos(Handle, topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
             }
 
             Redraw();
@@ -232,6 +331,7 @@ internal sealed class Overlay : IDisposable
             {
                 PlaceAboveTarget();
             }
+            owner.ReportReady();
         }
 
         /// <summary>Puts the overlay directly above its target, never above unrelated windows.</summary>
@@ -245,7 +345,8 @@ internal sealed class Overlay : IDisposable
             if (prev == IntPtr.Zero || prevTopmost != topmost)
                 insertAfter = topmost ? HWND_TOPMOST : HWND_TOP;
 
-            SetWindowPos(Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            if (!SetWindowPos(Handle, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
         }
 
         private void Redraw()
@@ -255,26 +356,71 @@ internal sealed class Overlay : IDisposable
 
             using var bmp = TrafficLightRenderer.Render(s, buttons, pressed, groupHover);
             IntPtr screen = GetDC(IntPtr.Zero);
-            IntPtr mem = CreateCompatibleDC(screen);
-            IntPtr hbmp = bmp.GetHbitmap(Color.FromArgb(0));
-            IntPtr old = SelectObject(mem, hbmp);
+            if (screen == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            IntPtr mem = IntPtr.Zero;
+            IntPtr bitmap = IntPtr.Zero;
+            IntPtr old = IntPtr.Zero;
             try
             {
+                mem = CreateCompatibleDC(screen);
+                if (mem == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                var info = new BITMAPINFO
+                {
+                    Header = new BITMAPINFOHEADER
+                    {
+                        Size = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                        Width = bmp.Width,
+                        Height = -bmp.Height,
+                        Planes = 1,
+                        BitCount = 32,
+                        Compression = BI_RGB,
+                    },
+                };
+                bitmap = CreateDIBSection(screen, ref info, DIB_RGB_COLORS, out IntPtr pixels, IntPtr.Zero, 0);
+                if (bitmap == IntPtr.Zero || pixels == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+                CopyPixels(bmp, pixels);
+
+                old = SelectObject(mem, bitmap);
+                if (old == IntPtr.Zero || old == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+
                 var dst = new POINT(s.Bounds.Left, s.Bounds.Top);
                 var size = new SIZE(bmp.Width, bmp.Height);
                 var src = new POINT(0, 0);
                 var blend = new BLENDFUNCTION { BlendOp = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
-                UpdateLayeredWindow(Handle, screen, ref dst, ref size, mem, ref src, 0, ref blend, ULW_ALPHA);
+                if (!UpdateLayeredWindow(Handle, screen, ref dst, ref size, mem, ref src, 0, ref blend, ULW_ALPHA))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
             }
             finally
             {
-                SelectObject(mem, old);
-                DeleteObject(hbmp);
-                DeleteDC(mem);
+                if (old != IntPtr.Zero && old != new IntPtr(-1) && mem != IntPtr.Zero) SelectObject(mem, old);
+                if (bitmap != IntPtr.Zero) DeleteObject(bitmap);
+                if (mem != IntPtr.Zero) DeleteDC(mem);
                 ReleaseDC(IntPtr.Zero, screen);
             }
         }
 
+        private static void CopyPixels(Bitmap bitmap, IntPtr destination)
+        {
+            var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+            var data = bitmap.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            try
+            {
+                int rowLength = bitmap.Width * 4;
+                var row = new byte[rowLength];
+                for (int y = 0; y < bitmap.Height; y++)
+                {
+                    IntPtr sourceRow = IntPtr.Add(data.Scan0, y * data.Stride);
+                    Marshal.Copy(sourceRow, row, 0, rowLength);
+                    Marshal.Copy(row, 0, IntPtr.Add(destination, y * rowLength), rowLength);
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+        }
         private int HitButton(Point p)
         {
             if (state == null) return -1;
@@ -336,7 +482,7 @@ internal sealed class Overlay : IDisposable
                 return;
             }
             ReleaseCapture();
-            PostMessage(owner.Target, WM_SYSCOMMAND, (IntPtr)SC_DRAGMOVE, IntPtr.Zero);
+            PostTargetMessage(WM_SYSCOMMAND, (IntPtr)SC_DRAGMOVE, IntPtr.Zero);
         }
 
         private void OnLeftUp(Point p)
@@ -351,10 +497,10 @@ internal sealed class Overlay : IDisposable
                 switch (buttons[was].Kind)
                 {
                     case ButtonKind.Close:
-                        PostMessage(owner.Target, WM_SYSCOMMAND, (IntPtr)SC_CLOSE, IntPtr.Zero);
+                        PostTargetMessage(WM_SYSCOMMAND, (IntPtr)SC_CLOSE, IntPtr.Zero);
                         break;
                     case ButtonKind.Minimize:
-                        PostMessage(owner.Target, WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
+                        PostTargetMessage(WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
                         break;
                     case ButtonKind.Zoom:
                         ToggleZoom();
@@ -369,7 +515,12 @@ internal sealed class Overlay : IDisposable
         private void ToggleZoom()
         {
             int cmd = IsZoomed(owner.Target) ? SC_RESTORE : SC_MAXIMIZE;
-            PostMessage(owner.Target, WM_SYSCOMMAND, (IntPtr)cmd, IntPtr.Zero);
+            PostTargetMessage(WM_SYSCOMMAND, (IntPtr)cmd, IntPtr.Zero);
+        }
+
+        private void PostTargetMessage(int message, IntPtr wParam, IntPtr lParam)
+        {
+            if (!PostMessage(owner.Target, message, wParam, lParam)) owner.Fail();
         }
 
         private static Point PointFrom(IntPtr lParam)

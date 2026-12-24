@@ -1,6 +1,7 @@
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace TrafficLight;
 
@@ -26,7 +27,6 @@ internal sealed record OverlayState(
     bool CanMinimize,
     bool CanMaximize,
     bool CloseOnly,
-    int CornerRadius,
     float Scale,
     bool Topmost);
 
@@ -93,20 +93,10 @@ internal static class TrafficLightRenderer
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         g.CompositingQuality = CompositingQuality.HighQuality;
 
-        // Background patch that hides the native caption buttons.
         using (var bg = new SolidBrush(Color.FromArgb(255, s.Background)))
         {
-            if (s.CornerRadius > 0)
-            {
-                using var path = TopRightRounded(new RectangleF(0, 0, w, h), s.CornerRadius);
-                g.FillPath(bg, path);
-            }
-            else
-            {
-                g.SmoothingMode = SmoothingMode.None;
-                g.FillRectangle(bg, 0, 0, w, h);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-            }
+            using var path = Capsule(new RectangleF(0, 0, w, h));
+            g.FillPath(bg, path);
         }
 
         bool dark = Luminance(s.Background) < 0.5;
@@ -147,6 +137,7 @@ internal static class TrafficLightRenderer
                 DrawGlyph(g, b, glyph, s.Scale, s.Maximized);
         }
 
+        SetTransparentHitTestPixels(bmp, s.Background);
         return bmp;
     }
 
@@ -193,17 +184,63 @@ internal static class TrafficLightRenderer
         }
     }
 
-    private static GraphicsPath TopRightRounded(RectangleF r, float radius)
+    private static GraphicsPath Capsule(RectangleF r)
     {
         var p = new GraphicsPath();
-        float d = radius * 2;
-        p.AddLine(r.Left, r.Bottom, r.Left, r.Top);
-        p.AddLine(r.Left, r.Top, r.Right - radius, r.Top);
-        p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-        p.AddLine(r.Right, r.Top + radius, r.Right, r.Bottom);
+        float diameter = Math.Min(r.Width, r.Height);
+        if (r.Width >= r.Height)
+        {
+            p.AddArc(r.Left, r.Top, diameter, diameter, 90, 180);
+            p.AddLine(r.Left + diameter / 2, r.Top, r.Right - diameter / 2, r.Top);
+            p.AddArc(r.Right - diameter, r.Top, diameter, diameter, 270, 180);
+            p.AddLine(r.Right - diameter / 2, r.Bottom, r.Left + diameter / 2, r.Bottom);
+        }
+        else
+        {
+            p.AddArc(r.Left, r.Top, diameter, diameter, 180, 180);
+            p.AddLine(r.Right, r.Top + diameter / 2, r.Right, r.Bottom - diameter / 2);
+            p.AddArc(r.Left, r.Bottom - diameter, diameter, diameter, 0, 180);
+            p.AddLine(r.Left, r.Bottom - diameter / 2, r.Left, r.Top + diameter / 2);
+        }
         p.CloseFigure();
         return p;
     }
+
+    private static void SetTransparentHitTestPixels(Bitmap bitmap, Color background)
+    {
+        var rect = new Rectangle(0, 0, bitmap.Width, bitmap.Height);
+        var data = bitmap.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppPArgb);
+        try
+        {
+            int rowLength = Math.Abs(data.Stride);
+            var row = new byte[rowLength];
+            byte blue = PremultiplyForAlphaOne(background.B);
+            byte green = PremultiplyForAlphaOne(background.G);
+            byte red = PremultiplyForAlphaOne(background.R);
+
+            for (int y = 0; y < bitmap.Height; y++)
+            {
+                IntPtr rowAddress = IntPtr.Add(data.Scan0, y * data.Stride);
+                Marshal.Copy(rowAddress, row, 0, rowLength);
+                for (int x = 0; x < bitmap.Width; x++)
+                {
+                    int pixel = x * 4;
+                    if (row[pixel + 3] != 0) continue;
+                    row[pixel] = blue;
+                    row[pixel + 1] = green;
+                    row[pixel + 2] = red;
+                    row[pixel + 3] = 1;
+                }
+                Marshal.Copy(row, 0, rowAddress, rowLength);
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(data);
+        }
+    }
+
+    private static byte PremultiplyForAlphaOne(byte channel) => channel >= 128 ? (byte)1 : (byte)0;
 
     public static double Luminance(Color c) => (0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B) / 255.0;
 
