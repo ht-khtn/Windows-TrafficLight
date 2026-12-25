@@ -24,6 +24,8 @@ internal sealed class WindowTracker : IDisposable
         public Geometry? LastGeometry;
         public long LastGeometryChangeAt;
         public int UnchangedSamples;
+        public bool HasObservedPlacementChange;
+        public bool MovementConfirmed;
     }
 
     /// <summary>Caption button position learned through WM_NCHITTEST, relative to the frame's top-right corner.</summary>
@@ -281,8 +283,6 @@ internal sealed class WindowTracker : IDisposable
             LastGeometry = measured.TryGetValue(hwnd, out var previous) ? previous : null,
             LastGeometryChangeAt = now,
         };
-        if (overlays.TryGetValue(hwnd, out var overlay))
-            overlay.Update(Hidden);
         UpdateTransitionTimer();
     }
 
@@ -301,19 +301,30 @@ internal sealed class WindowTracker : IDisposable
             var geo = IsWindowVisible(hwnd) && !IsIconic(hwnd) ? Measure(hwnd) : null;
             if (geo != null)
             {
-                if (transition.LastGeometry != geo)
+                if (transition.LastGeometry == null)
                 {
+                    transition.LastGeometry = geo;
+                }
+                else if (!SamePlacement(transition.LastGeometry, geo))
+                {
+                    if (transition.HasObservedPlacementChange)
+                        transition.MovementConfirmed = true;
+                    transition.HasObservedPlacementChange = true;
                     transition.LastGeometry = geo;
                     transition.LastGeometryChangeAt = now;
                     transition.UnchangedSamples = 0;
+                    if (transition.MovementConfirmed && overlays.TryGetValue(hwnd, out var overlay))
+                        UpdateOverlay(overlay, hwnd, geo, resample: false);
                 }
                 else
                 {
+                    transition.LastGeometry = geo;
                     transition.UnchangedSamples++;
                 }
             }
 
-            bool stable = transition.UnchangedSamples >= 4 &&
+            bool stable = transition.HasObservedPlacementChange &&
+                transition.UnchangedSamples >= 4 &&
                 now - transition.LastGeometryChangeAt >= 200;
             bool watchdogExpired = now - transition.StartedAt >= 2000;
             if (stable || watchdogExpired)
@@ -339,6 +350,17 @@ internal sealed class WindowTracker : IDisposable
             SyncWindow(hwnd, resample: false, transitionCommit: true);
         }
     }
+
+    private static bool SamePlacement(Geometry first, Geometry second) =>
+        first.Frame.Left == second.Frame.Left &&
+        first.Frame.Top == second.Frame.Top &&
+        first.Frame.Right == second.Frame.Right &&
+        first.Frame.Bottom == second.Frame.Bottom &&
+        first.Cover.Left == second.Cover.Left &&
+        first.Cover.Top == second.Cover.Top &&
+        first.Cover.Right == second.Cover.Right &&
+        first.Cover.Bottom == second.Cover.Bottom &&
+        first.Scale == second.Scale;
 
     private void UpdateTransitionTimer()
     {
@@ -455,6 +477,12 @@ internal sealed class WindowTracker : IDisposable
             resample = true;
         }
 
+        UpdateOverlay(overlay, hwnd, geo, resample);
+        return geometryChanged;
+    }
+
+    private void UpdateOverlay(Overlay overlay, IntPtr hwnd, Geometry geo, bool resample)
+    {
         if ((resample || overlay.Background == null) && !moving.Contains(hwnd))
         {
             var color = SampleTitleBar(hwnd, geo);
@@ -472,7 +500,6 @@ internal sealed class WindowTracker : IDisposable
             CloseOnly: geo.CloseOnly,
             Scale: geo.Scale,
             Topmost: geo.Topmost));
-        return geometryChanged;
     }
 
     private void SetRetryEligibility(IntPtr hwnd, bool eligible)
@@ -506,6 +533,7 @@ internal sealed class WindowTracker : IDisposable
 
         RECT cover;
         bool hasMin, hasMax;
+        bool usingDwmFallback = false;
         var probe = GetProbe(hwnd, frame, dpi, scale, maximized);
         if (probe is { Found: true })
         {
@@ -515,21 +543,25 @@ internal sealed class WindowTracker : IDisposable
         }
         else
         {
+            usingDwmFallback = true;
             // Windows whose caption buttons are drawn by DWM (e.g. File Explorer) don't answer
             // WM_NCHITTEST with button codes, but DWM knows where it drew them.
             if ((style & WS_SYSMENU) == 0) return null;
             if (DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, out RECT b, Marshal.SizeOf<RECT>()) != 0) return null;
             if (b.Width < 20 * scale || b.Height < 10 * scale) return null;
-            GetWindowRect(hwnd, out RECT wr);
+            if (!GetWindowRect(hwnd, out RECT wr)) return null;
             cover = new RECT(wr.Left + b.Left, wr.Top + b.Top, wr.Left + b.Right, wr.Top + b.Bottom);
             hasMin = hasMax = (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0;
         }
 
-        // Stay inside the visible frame and leave the 1px window border alone.
-        int border = maximized ? 0 : 1;
-        cover.Top = Math.Max(cover.Top, frame.Top + border);
-        cover.Right = Math.Min(cover.Right, frame.Right - border);
-        cover.Left = Math.Max(cover.Left, frame.Left);
+        if (!usingDwmFallback)
+        {
+            // Stay inside the visible frame and leave the 1px window border alone.
+            int border = maximized ? 0 : 1;
+            cover.Top = Math.Max(cover.Top, frame.Top + border);
+            cover.Right = Math.Min(cover.Right, frame.Right - border);
+            cover.Left = Math.Max(cover.Left, frame.Left);
+        }
         if (cover.Width < 20 * scale || cover.Height < 10 * scale || cover.Height > 90 * scale) return null;
 
         bool hasSysMenu = (style & WS_SYSMENU) != 0;
