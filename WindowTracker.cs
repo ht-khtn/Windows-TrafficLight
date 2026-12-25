@@ -21,17 +21,25 @@ internal sealed class WindowTracker : IDisposable
     {
         public long StartedAt;
         public bool RestorePending;
+        public Geometry? StartGeometry;
         public Geometry? LastGeometry;
+        public Geometry? TargetGeometry;
         public long LastGeometryChangeAt;
         public int UnchangedSamples;
-        public bool HasObservedPlacementChange;
-        public bool MovementConfirmed;
+        public int PlacementChanges;
+        public bool HasIntermediateGeometry;
+        public bool IsInterpolating;
+        public long InterpolationStartedAt;
+        public bool InterpolationCompleted;
     }
 
     /// <summary>Caption button position learned through WM_NCHITTEST, relative to the frame's top-right corner.</summary>
-    private sealed record Probe(bool Maximized, uint Dpi, bool Found, int LeftFromRight, int Height,
+    private sealed record Probe(bool Maximized, uint Dpi, bool Found, int LeftFromRight, int TopOffset, int Height,
         bool HasMinimize, bool HasMaximize, long Time, int Misses = 0);
 
+    private sealed record CaptionTopOffset(uint Dpi, bool Maximized, int OffsetY);
+
+    private const int TransitionInterpolationDurationMs = 200;
     private static readonly OverlayState Hidden = new(false, default, Color.Empty, false, false, false, false, false, 1, false);
 
     private readonly Dictionary<IntPtr, Overlay> overlays = new();
@@ -39,6 +47,7 @@ internal sealed class WindowTracker : IDisposable
     private readonly Dictionary<IntPtr, Geometry> measured = new();
     private readonly Dictionary<IntPtr, Transition> transitions = new();
     private readonly Dictionary<IntPtr, Probe> probes = new();
+    private readonly Dictionary<IntPtr, CaptionTopOffset> captionTopOffsets = new();
     private readonly Dictionary<uint, bool> elevatedPids = new();
     private readonly HashSet<IntPtr> moving = new();
     private readonly HashSet<IntPtr> minimizing = new();
@@ -108,6 +117,7 @@ internal sealed class WindowTracker : IDisposable
         measured.Clear();
         transitions.Clear();
         probes.Clear();
+        captionTopOffsets.Clear();
         moving.Clear();
         minimizing.Clear();
         resampleExpirations.Clear();
@@ -240,6 +250,7 @@ internal sealed class WindowTracker : IDisposable
                 retries.Remove(hwnd);
                 measured.Remove(hwnd);
                 probes.Remove(hwnd);
+                captionTopOffsets.Remove(hwnd);
                 ScheduleRetryTimer();
                 continue;
             }
@@ -280,7 +291,8 @@ internal sealed class WindowTracker : IDisposable
         {
             StartedAt = now,
             RestorePending = restorePending || wasRestorePending,
-            LastGeometry = measured.TryGetValue(hwnd, out var previous) ? previous : null,
+            StartGeometry = measured.TryGetValue(hwnd, out var previous) ? previous : null,
+            LastGeometry = previous,
             LastGeometryChangeAt = now,
         };
         UpdateTransitionTimer();
@@ -301,31 +313,83 @@ internal sealed class WindowTracker : IDisposable
             var geo = IsWindowVisible(hwnd) && !IsIconic(hwnd) ? Measure(hwnd) : null;
             if (geo != null)
             {
-                if (transition.LastGeometry == null)
+                var previous = transition.LastGeometry;
+                transition.LastGeometry = geo;
+                if (previous != null && !SamePlacement(previous, geo))
                 {
-                    transition.LastGeometry = geo;
-                }
-                else if (!SamePlacement(transition.LastGeometry, geo))
-                {
-                    if (transition.HasObservedPlacementChange)
-                        transition.MovementConfirmed = true;
-                    transition.HasObservedPlacementChange = true;
-                    transition.LastGeometry = geo;
+                    transition.PlacementChanges++;
                     transition.LastGeometryChangeAt = now;
                     transition.UnchangedSamples = 0;
-                    if (transition.MovementConfirmed && overlays.TryGetValue(hwnd, out var overlay))
-                        UpdateOverlay(overlay, hwnd, geo, resample: false);
+                    bool targetChanged = transition.TargetGeometry == null ||
+                        !SamePlacement(transition.TargetGeometry, geo);
+                    transition.TargetGeometry = geo;
+
+                    if (transition.IsInterpolating)
+                    {
+                        if (targetChanged)
+                        {
+                            transition.IsInterpolating = false;
+                            transition.HasIntermediateGeometry = true;
+                            transition.InterpolationCompleted = false;
+                            if (overlays.TryGetValue(hwnd, out var overlay))
+                                UpdateOverlay(overlay, hwnd, geo, resample: false, sampleIfMissing: false);
+                        }
+                    }
+                    else if (transition.PlacementChanges > 1)
+                    {
+                        transition.HasIntermediateGeometry = true;
+                        if (overlays.TryGetValue(hwnd, out var overlay))
+                            UpdateOverlay(overlay, hwnd, geo, resample: false, sampleIfMissing: false);
+                    }
                 }
                 else
                 {
-                    transition.LastGeometry = geo;
-                    transition.UnchangedSamples++;
+                    if (previous != null)
+                    {
+                        transition.UnchangedSamples++;
+                        if (transition.TargetGeometry != null &&
+                            SamePlacement(transition.TargetGeometry, geo))
+                            transition.TargetGeometry = geo;
+                    }
+
+                    if (!transition.HasIntermediateGeometry &&
+                        !transition.IsInterpolating &&
+                        !transition.InterpolationCompleted &&
+                        transition.PlacementChanges == 1 &&
+                        transition.UnchangedSamples >= 2 &&
+                        transition.StartGeometry != null &&
+                        transition.TargetGeometry != null)
+                    {
+                        transition.IsInterpolating = true;
+                        transition.InterpolationStartedAt = now;
+                        transition.InterpolationCompleted = false;
+                    }
                 }
             }
 
-            bool stable = transition.HasObservedPlacementChange &&
-                transition.UnchangedSamples >= 4 &&
-                now - transition.LastGeometryChangeAt >= 200;
+            if (transition.IsInterpolating && transition.StartGeometry != null &&
+                transition.TargetGeometry != null && overlays.TryGetValue(hwnd, out var transitioningOverlay))
+            {
+                long elapsed = now - transition.InterpolationStartedAt;
+                float t = Math.Clamp(elapsed / (float)TransitionInterpolationDurationMs, 0f, 1f);
+                if (t >= 1f)
+                {
+                    UpdateOverlay(transitioningOverlay, hwnd, transition.TargetGeometry,
+                        resample: false, sampleIfMissing: false);
+                    transition.IsInterpolating = false;
+                    transition.InterpolationCompleted = true;
+                }
+                else
+                {
+                    UpdateOverlay(transitioningOverlay, hwnd,
+                        InterpolateGeometry(transition.StartGeometry, transition.TargetGeometry, EaseOutCubic(t)),
+                        resample: false, sampleIfMissing: false);
+                }
+            }
+
+            bool stable = transition.UnchangedSamples >= 4 &&
+                now - transition.LastGeometryChangeAt >= TransitionInterpolationDurationMs &&
+                !transition.IsInterpolating;
             bool watchdogExpired = now - transition.StartedAt >= 2000;
             if (stable || watchdogExpired)
                 CompleteTransition(hwnd, geo);
@@ -350,6 +414,34 @@ internal sealed class WindowTracker : IDisposable
             SyncWindow(hwnd, resample: false, transitionCommit: true);
         }
     }
+
+    private static float EaseOutCubic(float t)
+    {
+        t = Math.Clamp(t, 0f, 1f);
+        float inverse = 1f - t;
+        return 1f - inverse * inverse * inverse;
+    }
+
+    private static Geometry InterpolateGeometry(Geometry start, Geometry target, float t)
+    {
+        RECT frame = InterpolateRect(start.Frame, target.Frame, t);
+        RECT cover = InterpolateRect(start.Cover, target.Cover, t);
+        float scale = start.Scale + (target.Scale - start.Scale) * t;
+        return new Geometry(frame, cover, scale, target.Maximized, target.CanMinimize,
+            target.CanMaximize, target.CloseOnly, target.Topmost);
+    }
+
+    private static RECT InterpolateRect(RECT start, RECT target, float t)
+    {
+        int left = InterpolateCoordinate(start.Left, target.Left, t);
+        int top = InterpolateCoordinate(start.Top, target.Top, t);
+        int right = Math.Max(left, InterpolateCoordinate(start.Right, target.Right, t));
+        int bottom = Math.Max(top, InterpolateCoordinate(start.Bottom, target.Bottom, t));
+        return new RECT(left, top, right, bottom);
+    }
+
+    private static int InterpolateCoordinate(int start, int target, float t) =>
+        (int)Math.Round(start + ((double)target - start) * t);
 
     private static bool SamePlacement(Geometry first, Geometry second) =>
         first.Frame.Left == second.Frame.Left &&
@@ -402,6 +494,7 @@ internal sealed class WindowTracker : IDisposable
         retries.Remove(hwnd);
         measured.Remove(hwnd);
         transitions.Remove(hwnd);
+        captionTopOffsets.Remove(hwnd);
         resampleExpirations.Remove(hwnd);
         ScheduleRetryTimer();
         UpdateTransitionTimer();
@@ -439,6 +532,7 @@ internal sealed class WindowTracker : IDisposable
             retries.Remove(hwnd);
             probes.Remove(hwnd);
             measured.Remove(hwnd);
+            captionTopOffsets.Remove(hwnd);
             resampleExpirations.Remove(hwnd);
             overlay = null;
         }
@@ -481,9 +575,9 @@ internal sealed class WindowTracker : IDisposable
         return geometryChanged;
     }
 
-    private void UpdateOverlay(Overlay overlay, IntPtr hwnd, Geometry geo, bool resample)
+    private void UpdateOverlay(Overlay overlay, IntPtr hwnd, Geometry geo, bool resample, bool sampleIfMissing = true)
     {
-        if ((resample || overlay.Background == null) && !moving.Contains(hwnd))
+        if ((resample || (sampleIfMissing && overlay.Background == null)) && !moving.Contains(hwnd))
         {
             var color = SampleTitleBar(hwnd, geo);
             if (color.HasValue) overlay.Background = color;
@@ -537,7 +631,8 @@ internal sealed class WindowTracker : IDisposable
         var probe = GetProbe(hwnd, frame, dpi, scale, maximized);
         if (probe is { Found: true })
         {
-            cover = new RECT(frame.Right - probe.LeftFromRight, frame.Top, frame.Right, frame.Top + probe.Height);
+            int coverTop = frame.Top + probe.TopOffset;
+            cover = new RECT(frame.Right - probe.LeftFromRight, coverTop, frame.Right, coverTop + probe.Height);
             hasMin = probe.HasMinimize;
             hasMax = probe.HasMaximize;
         }
@@ -551,6 +646,9 @@ internal sealed class WindowTracker : IDisposable
             if (b.Width < 20 * scale || b.Height < 10 * scale) return null;
             if (!GetWindowRect(hwnd, out RECT wr)) return null;
             cover = new RECT(wr.Left + b.Left, wr.Top + b.Top, wr.Left + b.Right, wr.Top + b.Bottom);
+            int topOffset = GetCaptionTopOffset(hwnd, dpi, maximized, wr, b, scale);
+            cover.Top += topOffset;
+            cover.Bottom += topOffset;
             hasMin = hasMax = (style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) != 0;
         }
 
@@ -571,6 +669,71 @@ internal sealed class WindowTracker : IDisposable
         return new Geometry(frame, cover, scale, maximized, canMin, canMax,
             CloseOnly: !hasMin && !hasMax,
             Topmost: (ex & WS_EX_TOPMOST) != 0);
+    }
+
+    private int GetCaptionTopOffset(IntPtr hwnd, uint dpi, bool maximized, RECT windowRect, RECT buttonBounds, float scale)
+    {
+        bool hasCachedOffset = false;
+        int cachedOffset = 0;
+        if (captionTopOffsets.TryGetValue(hwnd, out var cached))
+        {
+            if (cached.Dpi == dpi && cached.Maximized == maximized)
+            {
+                hasCachedOffset = true;
+                cachedOffset = cached.OffsetY;
+            }
+            else
+            {
+                captionTopOffsets.Remove(hwnd);
+            }
+        }
+
+        if (hwnd != foreground) return hasCachedOffset ? cachedOffset : 0;
+
+        int size = Marshal.SizeOf<TITLEBARINFOEX>();
+        IntPtr infoPtr = Marshal.AllocHGlobal(size);
+        try
+        {
+            var info = new TITLEBARINFOEX
+            {
+                cbSize = (uint)size,
+                rgstate = new uint[CCHILDREN_TITLEBAR + 1],
+                rgrect = new RECT[CCHILDREN_TITLEBAR + 1],
+            };
+            Marshal.StructureToPtr(info, infoPtr, fDeleteOld: false);
+            IntPtr sent = SendMessageTimeout(hwnd, WM_GETTITLEBARINFOEX, IntPtr.Zero, infoPtr,
+                SMTO_ABORTIFHUNG, 50, out _);
+            if (sent != IntPtr.Zero)
+            {
+                var result = Marshal.PtrToStructure<TITLEBARINFOEX>(infoPtr);
+                const int minimizeButtonIndex = 2;
+                if (result.rgstate is { Length: > minimizeButtonIndex } &&
+                    result.rgrect is { Length: > minimizeButtonIndex })
+                {
+                    RECT minimizeButton = result.rgrect[minimizeButtonIndex];
+                    uint unavailableStates = STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN |
+                        STATE_SYSTEM_UNAVAILABLE;
+                    bool withinWindow = !minimizeButton.IsEmpty &&
+                        minimizeButton.Left >= windowRect.Left &&
+                        minimizeButton.Top >= windowRect.Top &&
+                        minimizeButton.Right <= windowRect.Right &&
+                        minimizeButton.Bottom <= windowRect.Bottom;
+                    int offset = minimizeButton.Top - (windowRect.Top + buttonBounds.Top);
+                    if (withinWindow && (result.rgstate[minimizeButtonIndex] & unavailableStates) == 0 &&
+                        Math.Abs((long)offset) <= 32f * scale)
+                    {
+                        captionTopOffsets[hwnd] = new CaptionTopOffset(dpi, maximized, offset);
+                        return offset;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(infoPtr);
+        }
+
+        return hasCachedOffset ? cachedOffset : 0;
     }
 
     private static bool IsFullscreen(IntPtr hwnd, RECT frame)
@@ -622,7 +785,7 @@ internal sealed class WindowTracker : IDisposable
     private static Probe? RunProbe(IntPtr hwnd, RECT frame, uint dpi, float scale, bool maximized)
     {
         long now = Environment.TickCount64;
-        var notFound = new Probe(maximized, dpi, false, 0, 0, false, false, now);
+        var notFound = new Probe(maximized, dpi, false, 0, 0, 0, false, false, now);
 
         // Every hit test is a cross-process round trip and buttons are dozens of pixels wide,
         // so sample every few pixels and go pixel by pixel only to pin down the edges.
@@ -672,15 +835,28 @@ internal sealed class WindowTracker : IDisposable
 
         int probeX = closeX - (int)(12 * scale);
         int limit = frame.Top + (int)(90 * scale);
-        int lastHit = int.MinValue;
+        int firstHit = int.MinValue, lastHit = int.MinValue;
         for (int yy = frame.Top; yy < limit; yy += step)
         {
             int ht = HitTest(hwnd, probeX, yy);
             if (ht == int.MinValue) return null;
-            if (ht == HTCLOSE) lastHit = yy;
+            if (ht == HTCLOSE)
+            {
+                if (firstHit == int.MinValue) firstHit = yy;
+                lastHit = yy;
+            }
             else if (lastHit != int.MinValue) break;
         }
-        if (lastHit == int.MinValue) return notFound;
+        if (firstHit == int.MinValue) return notFound;
+
+        int top = firstHit;
+        for (int yy = firstHit - 1, stop = Math.Max(firstHit - step, frame.Top); yy >= stop; yy--)
+        {
+            int ht = HitTest(hwnd, probeX, yy);
+            if (ht == int.MinValue) return null;
+            if (ht != HTCLOSE) break;
+            top = yy;
+        }
 
         int bottom = lastHit + 1;
         for (int yy = lastHit + 1, stop = Math.Min(lastHit + step, limit); yy < stop; yy++)
@@ -691,7 +867,8 @@ internal sealed class WindowTracker : IDisposable
             bottom = yy + 1;
         }
 
-        return new Probe(maximized, dpi, true, frame.Right - left, bottom - frame.Top, hasMin, hasMax, now);
+        return new Probe(maximized, dpi, true, frame.Right - left, top - frame.Top,
+            bottom - top, hasMin, hasMax, now);
     }
 
     private static bool IsCaptionButton(int ht) => ht is HTCLOSE or HTMAXBUTTON or HTMINBUTTON;

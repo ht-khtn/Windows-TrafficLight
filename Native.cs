@@ -15,6 +15,17 @@ internal static class Native
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct TITLEBARINFOEX
+    {
+        public uint cbSize;
+        public RECT rcTitleBar;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+        public uint[] rgstate;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+        public RECT[] rgrect;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X, Y; public POINT(int x, int y) { X = x; Y = y; } }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -70,6 +81,7 @@ internal static class Native
     // Messages
     public const int WM_DESTROY = 0x0002;
     public const int WM_NCHITTEST = 0x0084;
+    public const int WM_GETTITLEBARINFOEX = 0x033F;
     public const int WM_MOUSEACTIVATE = 0x0021;
     public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
@@ -93,6 +105,10 @@ internal static class Native
     public const int HTMINBUTTON = 8;
     public const int HTMAXBUTTON = 9;
     public const int HTCLOSE = 20;
+    public const int CCHILDREN_TITLEBAR = 5;
+    public const uint STATE_SYSTEM_UNAVAILABLE = 0x00000001;
+    public const uint STATE_SYSTEM_INVISIBLE = 0x00008000;
+    public const uint STATE_SYSTEM_OFFSCREEN = 0x00010000;
 
     // WinEvents
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
