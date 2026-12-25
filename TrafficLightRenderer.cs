@@ -45,6 +45,7 @@ internal static class TrafficLightRenderer
 
     public const float BaseDiameter = 14f;
     public const float BaseSpacing = 22f; // center to center
+    public const float BaseCapsuleHeight = 28f;
 
     public static LightButton[] Layout(OverlayState s)
     {
@@ -95,7 +96,9 @@ internal static class TrafficLightRenderer
 
         using (var bg = new SolidBrush(Color.FromArgb(255, s.Background)))
         {
-            using var path = Capsule(new RectangleF(0, 0, w, h));
+            float visualCapsuleHeight = Math.Min(h, BaseCapsuleHeight * s.Scale);
+            float visualCapsuleY = (h - visualCapsuleHeight) / 2f;
+            using var path = Capsule(new RectangleF(0, visualCapsuleY, w, visualCapsuleHeight));
             g.FillPath(bg, path);
         }
 

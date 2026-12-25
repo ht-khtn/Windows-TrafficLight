@@ -20,9 +20,9 @@ internal sealed class TrayApp : ApplicationContext
 
     public TrayApp()
     {
-        enabledItem = new ToolStripMenuItem("Ativado");
+        enabledItem = new ToolStripMenuItem("Enabled");
         enabledItem.Click += (_, _) => SetEnabled(!enabledItem.Checked);
-        startupItem = new ToolStripMenuItem("Iniciar com o Windows");
+        startupItem = new ToolStripMenuItem("Start with Windows");
         startupItem.Click += (_, _) => SetStartup(!startupItem.Checked);
 
         var menu = new ContextMenuStrip();
@@ -31,7 +31,7 @@ internal sealed class TrayApp : ApplicationContext
         menu.Items.Add(enabledItem);
         menu.Items.Add(startupItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem("Sair", null, (_, _) => ExitThread()));
+        menu.Items.Add(new ToolStripMenuItem("Exit", null, (_, _) => ExitThread()));
 
         tray = new NotifyIcon
         {
@@ -57,7 +57,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         if (!enabledItem.Checked) SetEnabled(true);
         tray.ShowBalloonTip(3000, "Windows TrafficLight",
-            "Já está em execução. Clique no ícone das três bolinhas na bandeja para pausar.", ToolTipIcon.Info);
+            "Windows TrafficLight is already running. Click the three-dot tray icon to pause it.", ToolTipIcon.Info);
     }
 
     private static string StartupCommand => $"\"{Environment.ProcessPath}\"";
@@ -83,7 +83,7 @@ internal sealed class TrayApp : ApplicationContext
     private void SetEnabled(bool enabled)
     {
         enabledItem.Checked = enabled;
-        tray.Text = enabled ? "Windows TrafficLight — ativado" : "Windows TrafficLight — pausado";
+        tray.Text = enabled ? "Windows TrafficLight — enabled" : "Windows TrafficLight — paused";
         if (enabled) tracker.Start(); else tracker.Stop();
         try
         {
@@ -126,7 +126,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Não foi possível alterar a inicialização: {ex.Message}", "Windows TrafficLight",
+            MessageBox.Show($"Could not change startup settings: {ex.Message}", "Windows TrafficLight",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
     }
